@@ -689,6 +689,26 @@ def get_themed_console(force_theme: Optional[Union[str, bool]] = None) -> Consol
     return _theme_manager.get_console(None)
 
 
+def get_compact_console(force_theme: Optional[Union[str, bool]] = None) -> Console:
+    """Console for the single-line ``--compact`` output.
+
+    Unlike the TUI console this must not force colour on: ``--compact`` is built
+    to feed statuslines and scripts, so rich decides for itself and emits plain
+    text whenever stdout is not a terminal (and honours ``NO_COLOR``).
+    Auto-highlighting is off too, or rich would recolour every number and clock
+    in the line and drown out the one field that is actually a warning.
+
+    Args:
+        force_theme: Theme name to force, or None for auto-detection.
+
+    Returns:
+        Rich Console instance for compact output.
+    """
+    theme_name = force_theme if isinstance(force_theme, str) and force_theme else None
+    theme: ThemeConfig = _theme_manager.get_theme(theme_name)
+    return Console(theme=theme.rich_theme, highlight=False)
+
+
 def print_themed(text: str, style: str = "info") -> None:
     """Print text with themed styling - backward compatibility.
 

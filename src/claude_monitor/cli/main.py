@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -24,7 +25,7 @@ from claude_monitor.cli.bootstrap import (
 from claude_monitor.core.plans import Plans, PlanType, get_token_limit
 from claude_monitor.core.settings import Settings
 from claude_monitor.data.aggregator import UsageAggregator
-from claude_monitor.data.analysis import analyze_usage
+from claude_monitor.data.analysis import analyze_usage, apply_reported_window_end
 from claude_monitor.data.reports import build_warehouse_report, format_report_csv
 from claude_monitor.data.warehouse import UsageWarehouse, default_warehouse_path
 from claude_monitor.error_handling import report_error
@@ -51,7 +52,11 @@ from claude_monitor.terminal.manager import (
     set_terminal_title,
     setup_terminal,
 )
-from claude_monitor.terminal.themes import get_themed_console, print_themed
+from claude_monitor.terminal.themes import (
+    get_compact_console,
+    get_themed_console,
+    print_themed,
+)
 from claude_monitor.ui.display_controller import DisplayController
 from claude_monitor.ui.table_views import TableViewsController
 from claude_monitor.utils.wsl import WSLDetector
@@ -174,22 +179,121 @@ def _has_fresh_limit_percentage(limits: Optional[dict]) -> bool:
     return False
 
 
+def _capture_age(limits: Optional[dict], now_epoch: int) -> Optional[int]:
+    """Seconds since these limits were captured, or None if unknown."""
+    if not isinstance(limits, dict):
+        return None
+    captured = limits.get("captured_at_epoch")
+    if not isinstance(captured, (int, float)) or isinstance(captured, bool):
+        return None
+    return max(0, now_epoch - int(captured))
+
+
 def _read_optional_api_limits(
     args: argparse.Namespace, official: Optional[dict], now_epoch: int
 ) -> Optional[dict]:
     if not getattr(args, "api", False):
         return None
-    if _has_fresh_limit_percentage(official):
-        return None
 
     cache_file = getattr(args, "api_cache_file", None)
     ttl_seconds = getattr(args, "api_ttl_seconds", 180)
+
+    # Skip the fetch only while the official capture is genuinely current. An
+    # official number stays "fresh" for ten minutes, but nothing refreshes it
+    # outside a Claude Code session — deferring to it there means staring at a
+    # minutes-old number until it finally expires. ``--api`` is an explicit
+    # request for live data, so it yields only to an equally current capture.
+    age = _capture_age(official, now_epoch)
+    if _has_fresh_limit_percentage(official) and age is not None and age <= ttl_seconds:
+        return None
     return read_api_limits(
         enabled=True,
         cache_path=Path(cache_file) if cache_file else None,
         now_epoch=now_epoch,
         ttl_seconds=ttl_seconds,
     )
+
+
+def _read_session_stdin(timeout: float = 1.0) -> Dict[str, Any]:
+    """Claude Code's session JSON from stdin, or ``{}`` when there is none.
+
+    Guarded three ways, because ``--once`` is a general-purpose mode and not only
+    a statusline hook: an interactive terminal is never read (that would block on
+    the user), the read happens on a daemon thread so a pipe nobody closes cannot
+    hang the command, and any non-JSON input degrades to ``{}`` rather than
+    raising. Claude Code writes and closes immediately, so the timeout is slack.
+    """
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+    except (AttributeError, ValueError):  # detached or closed stdin
+        return {}
+
+    raw: List[str] = []
+
+    def _read() -> None:
+        try:
+            raw.append(sys.stdin.read())
+        except Exception:  # unreadable stdin: leave raw empty
+            pass
+
+    reader = threading.Thread(target=_read, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if not raw or not raw[0].strip():
+        return {}
+    try:
+        payload = json.loads(raw[0])
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _session_model_name(session: Dict[str, Any]) -> Optional[str]:
+    """The model display name Claude Code reports for the live session."""
+    model = session.get("model")
+    if not isinstance(model, dict):
+        return None
+    name = model.get("display_name")
+    return name if isinstance(name, str) and name.strip() else None
+
+
+def _reported_reset_epoch(
+    official: Optional[dict], api_limits: Optional[dict]
+) -> Optional[int]:
+    """The five-hour reset epoch reported by the most trustworthy fresh source.
+
+    Official statusline limits outrank the experimental API, matching the trust
+    keystone the snapshot builder applies to percentages.
+    """
+    for limits in (official, api_limits):
+        if not limits or limits.get("stale"):
+            continue
+        window = limits.get("five_hour")
+        if not isinstance(window, dict):
+            continue
+        epoch = window.get("resets_at_epoch")
+        if isinstance(epoch, (int, float)) and not isinstance(epoch, bool):
+            return int(epoch)
+    return None
+
+
+def _apply_reported_reset(
+    data: Optional[dict], official: Optional[dict], api_limits: Optional[dict]
+) -> None:
+    """Align the current window with a reported reset before anything reads it.
+
+    Applied to the shared block list, so every consumer downstream — snapshot,
+    rich TUI, compact line, state file, terminal title, exit status — agrees on
+    when the limit lifts.
+    """
+    blocks = (data or {}).get("blocks")
+    reset_epoch = _reported_reset_epoch(official, api_limits)
+    # With nothing reported there is no correction to make, and the locally
+    # derived window must be left exactly as the analyzer produced it.
+    if not blocks or reset_epoch is None:
+        return
+    apply_reported_window_end(blocks, reset_epoch)
 
 
 def _effective_token_limit(args: argparse.Namespace, base_limit: int) -> int:
@@ -248,10 +352,31 @@ def _run_once(args: argparse.Namespace) -> int:
     )
 
     now_epoch = int(time.time())
+    # Claude Code pipes its session JSON to a statusline command, and it carries
+    # the official rate_limits. Capturing it here means a --once statusline gets
+    # the authoritative numbers with no network call at all.
+    session = _read_session_stdin()
+    # Only capture a payload that actually carries the block. Given one without,
+    # capture_statusline writes a tombstone — right for the dedicated
+    # --statusline writer, where a plan downgrade must clear official data rather
+    # than serve it forever, but destructive here: this runs on every statusline
+    # refresh, so a single payload missing rate_limits would erase good numbers
+    # and silently demote the reading to the experimental API (or to nothing).
+    if isinstance(session.get("rate_limits"), dict) and session["rate_limits"]:
+        try:
+            capture_statusline(session, now_epoch=now_epoch)
+        except OSError as e:  # a write failure must not sink the whole run
+            logging.getLogger(__name__).debug(f"statusline capture failed: {e}")
     official = read_official_limits(now_epoch=now_epoch)
     api_limits = _read_optional_api_limits(args, official, now_epoch)
+    _apply_reported_reset(data, official, api_limits)
     snapshot = build_snapshot(
-        data, args, token_limit, official=official, api_limits=api_limits
+        data,
+        args,
+        token_limit,
+        official=official,
+        api_limits=api_limits,
+        model=_session_model_name(session),
     )
     _maybe_set_terminal_title(args, snapshot)
     output = getattr(args, "output", "rich")
@@ -267,7 +392,14 @@ def _run_once(args: argparse.Namespace) -> int:
         )
         return 30
     elif getattr(args, "compact", False):
-        print(format_compact(snapshot))
+        # Rendered through a console so the run-out warning can be styled on a
+        # terminal; the markup resolves to plain text when the line is piped or
+        # redirected, keeping statusline and script consumers unchanged.
+        # soft_wrap stops a long line being folded on a narrow terminal.
+        console = get_compact_console(
+            force_theme=args.theme.lower() if getattr(args, "theme", None) else None
+        )
+        console.print(format_compact(snapshot, args), soft_wrap=True)
     else:
         console = get_themed_console(
             force_theme=args.theme.lower() if getattr(args, "theme", None) else None
@@ -501,6 +633,7 @@ def _run_monitoring(args: argparse.Namespace) -> None:
                     now_epoch = int(time.time())
                     official = read_official_limits(now_epoch=now_epoch)
                     api_limits = _read_optional_api_limits(args, official, now_epoch)
+                    _apply_reported_reset(data, official, api_limits)
                     snapshot = build_snapshot(
                         data,
                         args,
@@ -512,7 +645,7 @@ def _run_monitoring(args: argparse.Namespace) -> None:
                     _maybe_set_terminal_title(args, snapshot)
 
                     if getattr(args, "compact", False):
-                        renderable = format_compact(snapshot)
+                        renderable = format_compact(snapshot, args)
                     else:
                         renderable = display_controller.create_data_display(
                             data, args, token_limit_now, snapshot=snapshot

@@ -141,6 +141,30 @@ class SessionDisplayComponent:
             return ""
         return f" [dim]({label})[/]"
 
+    def _api_usage_line(
+        self,
+        pct: Optional[float],
+        confidence: Optional[str],
+        stale: bool = False,
+    ) -> str:
+        """The --show-both companion row carrying the reported (non-local) usage.
+
+        A missing percentage renders as ``--`` rather than 0.0%: the external
+        window is unknown, and an empty green bar would read as "barely used".
+        """
+        prefix = self._metric_prefix("🌐", "API Usage")
+        if pct is None:
+            char = "-" if ascii_fallback_enabled() else "░"
+            icon = "!" if ascii_fallback_enabled() else "⚪"
+            bar = f"{icon} [[table.border]{char * 50}[/]]"
+            reason = "stale" if stale else "unavailable"
+            # "  --" lands where "17.0" would, keeping the two rows' columns aligned.
+            return f"{prefix}{bar}   --  [dim]({reason})[/]"
+
+        bar = self._render_wide_progress_bar(pct)
+        suffix = self._limit_confidence_suffix(confidence, stale)
+        return f"{prefix}{bar} {pct:4.1f}%{suffix}"
+
     @staticmethod
     def _finite_float(value: Any) -> Optional[float]:
         if value is None:
@@ -315,6 +339,14 @@ class SessionDisplayComponent:
             screen_buffer.append(
                 f"{self._metric_prefix('📊', 'Token Usage')}{token_bar} {usage_percentage:4.1f}%{limit_suffix}    [value]{tokens_used:,}[/] / [dim]{token_limit:,}[/]{token_detail_suffix}"
             )
+            if kwargs.get("show_api_row", False):
+                screen_buffer.append(
+                    self._api_usage_line(
+                        kwargs.get("api_usage_percentage"),
+                        kwargs.get("api_limit_confidence"),
+                        kwargs.get("api_limit_stale", False),
+                    )
+                )
             screen_buffer.append("")
 
             messages_percentage = (
@@ -338,7 +370,7 @@ class SessionDisplayComponent:
             time_left_hours = int(time_remaining // 60)
             time_left_mins = int(time_remaining % 60)
             screen_buffer.append(
-                f"{self._metric_prefix('⏱️', 'Time to Reset')}{time_bar} {time_left_hours}h {time_left_mins}m"
+                f"{self._metric_prefix('⏳', 'Time to Reset')}{time_bar} {time_left_hours}h {time_left_mins}m"
             )
             screen_buffer.append("")
 
@@ -403,7 +435,7 @@ class SessionDisplayComponent:
             time_bar = self.time_progress.render(
                 elapsed_session_minutes, total_session_minutes
             )
-            screen_buffer.append(f"⏱️  [value]Time to Reset:[/]  {time_bar}")
+            screen_buffer.append(f"⏳  [value]Time to Reset:[/]  {time_bar}")
             screen_buffer.append("")
 
         screen_buffer.append("")

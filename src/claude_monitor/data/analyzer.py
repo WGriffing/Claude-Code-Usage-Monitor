@@ -18,6 +18,37 @@ from claude_monitor.utils.time_utils import TimezoneHandler
 
 logger = logging.getLogger(__name__)
 
+# Phrases that actually denote a usage limit. Matching bare "limit"/"rate"
+# substrings instead swept up ordinary prose — "generate", "accurate",
+# "limitations" — and every window mentioning any of them was recorded as a
+# limit event. That poisons the P90 limit calibration (which reads these as
+# ground truth) and the parsed reset time, so the match must be a real phrase.
+# Claude Code's machine-readable form is ``limit reached|<epoch>``.
+_LIMIT_PHRASES: Tuple[str, ...] = (
+    "limit reached",
+    "limit exceeded",
+    "limit hit",
+    "rate limit",
+    "usage limit",
+    "limit will reset",
+    # A quota qualifier in front of "limit" is specific enough to be safe; a
+    # bare "limit" is not.
+    "daily limit",
+    "weekly limit",
+    "monthly limit",
+    "session limit",
+    "message limit",
+)
+
+
+# HTTP status the API returns when a usage limit refuses the request.
+_RATE_LIMITED_STATUS = 429
+
+
+def _mentions_a_limit(content_lower: str) -> bool:
+    """Whether this text really reports a usage limit, not just the word."""
+    return any(phrase in content_lower for phrase in _LIMIT_PHRASES)
+
 
 class SessionAnalyzer:
     """Creates session blocks and detects limits."""
@@ -257,12 +288,59 @@ class SessionAnalyzer:
         """Detect token limit messages from a single JSONL entry."""
         entry_type = raw_data.get("type")
 
+        # An HTTP 429 the API actually returned is the only unambiguous signal
+        # that a limit was reached; it arrives on an assistant entry, which used
+        # to be ignored entirely, leaving text matching as the sole detector.
+        if entry_type == "assistant":
+            return self._process_api_error(raw_data)
         if entry_type == "system":
             return self._process_system_message(raw_data)
         if entry_type == "user":
             return self._process_user_message(raw_data)
 
         return None
+
+    def _process_api_error(self, raw_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """A refused request: the strongest evidence a window hit its limit.
+
+        Structured flags, so no phrase matching is involved. The user-facing
+        wording varies (it can read as a spend limit even on a subscription),
+        which is exactly why the status code is what gets trusted here.
+        """
+        if not raw_data.get("isApiErrorMessage"):
+            return None
+        if raw_data.get("apiErrorStatus") != _RATE_LIMITED_STATUS:
+            return None
+
+        timestamp_str = raw_data.get("timestamp")
+        if not timestamp_str:
+            return None
+        try:
+            timestamp = self.timezone_handler.parse_timestamp(timestamp_str)
+        except (ValueError, TypeError):
+            return None
+
+        return {
+            "type": "api_rate_limit",
+            "timestamp": timestamp,
+            "content": self._api_error_text(raw_data),
+            "reset_time": None,
+            "raw_data": raw_data,
+            "block_context": self._extract_block_context(raw_data),
+        }
+
+    @staticmethod
+    def _api_error_text(raw_data: Dict[str, Any]) -> str:
+        """The human-readable text of an API error entry, best effort."""
+        message = raw_data.get("message")
+        if not isinstance(message, dict):
+            return str(raw_data.get("error") or "rate limited")
+        parts = [
+            item.get("text", "")
+            for item in (message.get("content") or [])
+            if isinstance(item, dict) and item.get("type") == "text"
+        ]
+        return "".join(parts) or str(raw_data.get("error") or "rate limited")
 
     def _process_system_message(
         self, raw_data: Dict[str, Any]
@@ -273,7 +351,7 @@ class SessionAnalyzer:
             return None
 
         content_lower = content.lower()
-        if "limit" not in content_lower and "rate" not in content_lower:
+        if not _mentions_a_limit(content_lower):
             return None
 
         timestamp_str = raw_data.get("timestamp")
@@ -385,14 +463,7 @@ class SessionAnalyzer:
 
     def _is_opus_limit(self, content_lower: str) -> bool:
         """Check if content indicates an Opus-specific limit."""
-        if "opus" not in content_lower:
-            return False
-
-        limit_phrases = ["rate limit", "limit exceeded", "limit reached", "limit hit"]
-        return (
-            any(phrase in content_lower for phrase in limit_phrases)
-            or "limit" in content_lower
-        )
+        return "opus" in content_lower and _mentions_a_limit(content_lower)
 
     def _extract_wait_time(
         self, content: str, timestamp: datetime

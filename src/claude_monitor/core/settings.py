@@ -247,6 +247,11 @@ class Settings(BaseSettings):
         description="Freshness TTL for the experimental API cache in seconds",
     )
 
+    show_both: bool = Field(
+        default=False,
+        description="Show both the computed local token usage and the API reported token usage",
+    )
+
     data_paths: List[str] = Field(
         default_factory=list,
         description="Claude data directories to scan; repeat or comma-separate values",
@@ -577,6 +582,7 @@ class Settings(BaseSettings):
         args.api = self.api
         args.api_cache_file = self.api_cache_file
         args.api_ttl_seconds = self.api_ttl_seconds
+        args.show_both = self.show_both
         args.data_paths = list(self.data_paths)
         args.warehouse = self.warehouse
         args.warehouse_file = self.warehouse_file

@@ -4,11 +4,12 @@ Contains the main analyze_usage function and related analysis components.
 """
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 from claude_monitor.core.calculations import BurnRateCalculator
+from claude_monitor.core.limits import limit_tokens
 from claude_monitor.core.models import CostMode, SessionBlock, UsageEntry
 from claude_monitor.data.analyzer import SessionAnalyzer
 from claude_monitor.data.reader import load_usage_entries
@@ -209,6 +210,87 @@ def _convert_blocks_to_dict_format(blocks: List[SessionBlock]) -> List[Dict[str,
     return blocks_data
 
 
+# A window boundary is derived by rounding the first message down to the hour, so
+# it can sit at most an hour either side of the real one. A reported reset further
+# out than that belongs to a different window and must be left alone.
+_WINDOW_SKEW_TOLERANCE = timedelta(hours=1)
+
+
+def apply_reported_window_end(
+    blocks: List[Dict[str, Any]],
+    reset_epoch: Optional[Union[int, float]],
+    now: Optional[datetime] = None,
+) -> bool:
+    """Re-end the current window at a reported reset time, in place.
+
+    Blocks are cut from the first message rounded down to the hour plus five
+    hours, so every locally derived window ends exactly on the hour. Real windows
+    need not: a reported reset can land at :30. Two things go wrong when it does.
+    The countdown and "limit resets at" are off by the skew, and in the gap
+    between the local end and the real reset the block reads as expired — so the
+    live window disappears and the UI drops to "no active session".
+
+    Entries are not re-bucketed, so a token counted in this window stays in it;
+    only the boundary and the active flag move.
+
+    The live block list is cached and reused between refreshes, so this must be
+    idempotent and self-correcting: the active flag is always re-derived from the
+    effective end, never latched on.
+
+    Returns:
+        True when the window end moved.
+    """
+    if not blocks:
+        return False
+
+    candidates = [b for b in blocks if not b.get("isGap") and b.get("endTime")]
+    if not candidates:
+        return False
+    current = max(candidates, key=lambda b: b.get("startTime") or "")
+
+    local_end = _parse_utc(current.get("endTime"))
+    if local_end is None:
+        return False
+
+    current_time = now or datetime.now(timezone.utc)
+    reset_at = _parse_epoch_utc(reset_epoch)
+    moved = False
+    # Beyond the tolerance the reported reset describes a different window, so
+    # the locally derived end stands.
+    if reset_at is not None and abs(reset_at - local_end) <= _WINDOW_SKEW_TOLERANCE:
+        if reset_at != local_end:
+            logger.debug(
+                "Window end moved from %s to reported reset %s", local_end, reset_at
+            )
+            moved = True
+        current["endTime"] = reset_at.isoformat()
+        local_end = reset_at
+
+    current["isActive"] = local_end > current_time
+    return moved
+
+
+def _parse_utc(value: Any) -> Optional[datetime]:
+    """Parse an ISO timestamp as UTC-aware, or None if unusable."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _parse_epoch_utc(epoch: Optional[Union[int, float]]) -> Optional[datetime]:
+    """Parse an epoch seconds value as UTC-aware, or None if unusable."""
+    if epoch is None or isinstance(epoch, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(float(epoch), timezone.utc)
+    except (OSError, OverflowError, TypeError, ValueError):
+        return None
+
+
 def _create_base_block_dict(block: SessionBlock) -> Dict[str, Any]:
     """Create base block dictionary with required fields."""
     return {
@@ -226,8 +308,18 @@ def _create_base_block_dict(block: SessionBlock) -> Dict[str, Any]:
             "cacheCreationInputTokens": block.token_counts.cache_creation_tokens,
             "cacheReadInputTokens": block.token_counts.cache_read_tokens,
         },
-        "totalTokens": block.token_counts.input_tokens
-        + block.token_counts.output_tokens,
+        # Utilization measure, not the honest token total: cache reads are ~95%
+        # of raw volume but barely count against the limit, so counting them in
+        # full made a window read ~35 points high. The unweighted breakdown
+        # above stays intact for display. See core/limits.py.
+        "totalTokens": limit_tokens(
+            {
+                "inputTokens": block.token_counts.input_tokens,
+                "outputTokens": block.token_counts.output_tokens,
+                "cacheCreationInputTokens": block.token_counts.cache_creation_tokens,
+                "cacheReadInputTokens": block.token_counts.cache_read_tokens,
+            }
+        ),
         "costUSD": block.cost_usd,
         "models": block.models,
         "perModelStats": block.per_model_stats,

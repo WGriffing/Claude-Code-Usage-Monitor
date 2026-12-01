@@ -578,3 +578,117 @@ class TestSessionAnalyzerEdgeCases:
 
         # Should create separate blocks
         assert len(blocks) >= 2
+
+
+class TestLimitPhraseMatching:
+    """Limit detection must key off real phrases, not bare substrings.
+
+    Matching "limit"/"rate" anywhere swept up ordinary prose, and every window
+    mentioning one was recorded as a limit event — poisoning both the P90 limit
+    calibration (which treats these as ground truth) and the parsed reset time.
+    """
+
+    REAL = [
+        "limit reached|1787013000",
+        "you've reached your usage limit",
+        "claude opus 4 rate limit exceeded",
+        "daily limit for claude 3 opus",
+        "your weekly limit will reset at 8:30pm",
+    ]
+    PROSE = [
+        "The 20-minute Slack/GitLab sweep is running; all eleven MRs are green.",
+        "Generate a separate accurate corporate rate card for the quarter.",
+        "Discussed the limitations of the approach and moved on.",
+        "This is unlimited in scope.",
+        "I need to iterate on the rate of change here.",
+    ]
+
+    def test_real_limit_messages_are_detected(self) -> None:
+        from claude_monitor.data.analyzer import _mentions_a_limit
+
+        for text in self.REAL:
+            assert _mentions_a_limit(text.lower()) is True, text
+
+    def test_ordinary_prose_is_not_a_limit_event(self) -> None:
+        from claude_monitor.data.analyzer import _mentions_a_limit
+
+        for text in self.PROSE:
+            assert _mentions_a_limit(text.lower()) is False, text
+
+    def test_system_message_gate_rejects_prose(self) -> None:
+        analyzer = SessionAnalyzer()
+        for text in self.PROSE:
+            assert (
+                analyzer._process_system_message(
+                    {"content": text, "timestamp": "2026-08-17T12:00:00+00:00"}
+                )
+                is None
+            ), text
+
+    def test_system_message_gate_accepts_a_real_limit(self) -> None:
+        analyzer = SessionAnalyzer()
+        out = analyzer._process_system_message(
+            {
+                "content": "limit reached|1787013000",
+                "timestamp": "2026-08-17T12:00:00+00:00",
+            }
+        )
+        assert out is not None
+        assert out["type"] == "system_limit"
+
+
+class TestApiRateLimitDetection:
+    """A returned 429 is the only unambiguous limit signal, and it arrives on an
+    assistant entry — a type the detector used to ignore completely."""
+
+    @staticmethod
+    def _entry(**over) -> dict:
+        entry = {
+            "type": "assistant",
+            "isApiErrorMessage": True,
+            "apiErrorStatus": 429,
+            "error": "rate_limit",
+            "timestamp": "2026-08-17T16:11:00.000Z",
+            "message": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You've hit your individual spend limit · run /usage-credits",
+                    }
+                ]
+            },
+        }
+        entry.update(over)
+        return entry
+
+    def test_detects_a_returned_429(self) -> None:
+        out = SessionAnalyzer()._detect_single_limit(self._entry())
+        assert out is not None
+        assert out["type"] == "api_rate_limit"
+        assert "spend limit" in out["content"]
+
+    def test_trusts_the_status_not_the_wording(self) -> None:
+        """The text can read as a spend cap even on a subscription; 429 decides."""
+        out = SessionAnalyzer()._detect_single_limit(
+            self._entry(
+                message={"content": [{"type": "text", "text": "anything at all"}]}
+            )
+        )
+        assert out is not None and out["type"] == "api_rate_limit"
+
+    def test_ignores_other_api_errors_and_normal_replies(self) -> None:
+        analyzer = SessionAnalyzer()
+        assert analyzer._detect_single_limit(self._entry(apiErrorStatus=500)) is None
+        assert (
+            analyzer._detect_single_limit(self._entry(isApiErrorMessage=False)) is None
+        )
+        assert analyzer._detect_single_limit({"type": "assistant"}) is None
+
+    def test_requires_a_timestamp(self) -> None:
+        assert (
+            SessionAnalyzer()._detect_single_limit(self._entry(timestamp=None)) is None
+        )
+
+    def test_falls_back_to_the_error_field_for_text(self) -> None:
+        out = SessionAnalyzer()._detect_single_limit(self._entry(message=None))
+        assert out is not None and out["content"] == "rate_limit"

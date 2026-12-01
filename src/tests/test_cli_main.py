@@ -2,10 +2,17 @@
 
 import os
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from claude_monitor.cli.main import main
+from claude_monitor.cli.main import (
+    _apply_reported_reset,
+    _read_session_stdin,
+    _reported_reset_epoch,
+    _session_model_name,
+    main,
+)
 
 
 class TestMain:
@@ -329,3 +336,129 @@ class TestFunctions:
             )
             == 7000
         )
+
+
+class TestReportedResetEpoch:
+    """Official statusline limits outrank the experimental API, and stale loses."""
+
+    OFFICIAL = {"five_hour": {"resets_at_epoch": 1000}, "stale": False}
+    API = {"five_hour": {"resets_at_epoch": 2000}, "stale": False}
+
+    def test_prefers_official_over_api(self) -> None:
+        assert _reported_reset_epoch(self.OFFICIAL, self.API) == 1000
+
+    def test_falls_back_to_api_when_official_absent(self) -> None:
+        assert _reported_reset_epoch(None, self.API) == 2000
+
+    def test_skips_stale_sources(self) -> None:
+        stale_official = {**self.OFFICIAL, "stale": True}
+        assert _reported_reset_epoch(stale_official, self.API) == 2000
+        assert (
+            _reported_reset_epoch(stale_official, {**self.API, "stale": True}) is None
+        )
+
+    def test_ignores_missing_and_non_numeric_epochs(self) -> None:
+        assert _reported_reset_epoch(None, None) is None
+        assert _reported_reset_epoch({"five_hour": {}, "stale": False}, None) is None
+        assert (
+            _reported_reset_epoch(
+                {"five_hour": {"resets_at_epoch": True}, "stale": False}, None
+            )
+            is None
+        )
+        assert _reported_reset_epoch({"five_hour": "bad", "stale": False}, None) is None
+
+
+class TestApplyReportedReset:
+    def test_no_reported_reset_leaves_blocks_untouched(self) -> None:
+        """The default (no --api, no statusline) path must not be perturbed."""
+        blocks = [
+            {
+                "isGap": False,
+                "isActive": False,
+                "startTime": "2026-08-17T16:00:00+00:00",
+                "endTime": "2026-08-17T21:00:00+00:00",
+            }
+        ]
+        before = [dict(b) for b in blocks]
+        _apply_reported_reset({"blocks": blocks}, None, None)
+        assert blocks == before
+
+    def test_handles_empty_payload(self) -> None:
+        _apply_reported_reset(None, None, None)
+        _apply_reported_reset({}, None, None)
+        _apply_reported_reset({"blocks": []}, None, None)
+
+
+class TestReadSessionStdin:
+    """--once is a general mode, so reading stdin must never block or raise."""
+
+    @staticmethod
+    def _stdin(text: str, isatty: bool = False) -> Mock:
+        stream = Mock()
+        stream.isatty.return_value = isatty
+        stream.read.return_value = text
+        return stream
+
+    def test_reads_the_session_payload(self) -> None:
+        payload = '{"model": {"display_name": "Opus 5"}, "rate_limits": {}}'
+        with patch("sys.stdin", self._stdin(payload)):
+            assert _read_session_stdin()["model"]["display_name"] == "Opus 5"
+
+    def test_never_reads_an_interactive_terminal(self) -> None:
+        """Reading a tty would block on the user typing."""
+        stream = self._stdin("{}", isatty=True)
+        with patch("sys.stdin", stream):
+            assert _read_session_stdin() == {}
+        stream.read.assert_not_called()
+
+    def test_gives_up_rather_than_hanging_on_an_open_pipe(self) -> None:
+        """A pipe nobody closes must not wedge the command."""
+        started = threading.Event()
+
+        def _block() -> str:
+            started.set()
+            threading.Event().wait(30)  # never returns
+            return ""
+
+        stream = Mock()
+        stream.isatty.return_value = False
+        stream.read.side_effect = _block
+
+        with patch("sys.stdin", stream):
+            assert _read_session_stdin(timeout=0.1) == {}
+        assert started.wait(1), "the reader thread should have started"
+
+    def test_degrades_on_junk_and_non_object_json(self) -> None:
+        for text in ("", "   ", "not json", "[1, 2]", '"a string"', "null"):
+            with patch("sys.stdin", self._stdin(text)):
+                assert _read_session_stdin() == {}
+
+    def test_survives_a_detached_or_unreadable_stdin(self) -> None:
+        with patch("sys.stdin", None):
+            assert _read_session_stdin() == {}
+
+        stream = Mock()
+        stream.isatty.side_effect = ValueError("closed")
+        with patch("sys.stdin", stream):
+            assert _read_session_stdin() == {}
+
+        stream = Mock()
+        stream.isatty.return_value = False
+        stream.read.side_effect = OSError("boom")
+        with patch("sys.stdin", stream):
+            assert _read_session_stdin() == {}
+
+
+class TestSessionModelName:
+    def test_extracts_the_display_name(self) -> None:
+        assert (
+            _session_model_name({"model": {"display_name": "Sonnet 5"}}) == "Sonnet 5"
+        )
+
+    def test_returns_none_for_missing_or_malformed_shapes(self) -> None:
+        assert _session_model_name({}) is None
+        assert _session_model_name({"model": "Opus"}) is None
+        assert _session_model_name({"model": {}}) is None
+        assert _session_model_name({"model": {"display_name": "  "}}) is None
+        assert _session_model_name({"model": {"display_name": 5}}) is None

@@ -380,7 +380,8 @@ class DisplayController:
         )
         tokens_left = token_limit - tokens_used
 
-        # Calculate time data
+        # Calculate time data. The window end already carries any reported reset
+        # time (see apply_reported_window_end), so no overlay is needed here.
         time_data = self._calculate_time_data(session_data, current_time)
 
         # Calculate burn rate
@@ -391,7 +392,8 @@ class DisplayController:
             session_data, time_data, args, cost_limit_p90
         )
 
-        # Check notifications
+        # Check notifications. The cost projection belongs here — this warning is
+        # about the cost limit, not the token limit.
         notifications = self._check_notifications(
             token_limit,
             original_limit,
@@ -401,9 +403,14 @@ class DisplayController:
             time_data["reset_time"],
         )
 
-        # Format display times
+        # "Tokens will run out" must be the token forecast. The cost projection
+        # answers a different question, so it only stands in as a last resort —
+        # keeping this row equal to the compact line and the snapshot forecast.
+        predicted_end_time = (
+            self._snapshot_token_exhaustion(snapshot) or cost_data["predicted_end_time"]
+        )
         display_times = self._format_display_times(
-            args, current_time, cost_data["predicted_end_time"], time_data["reset_time"]
+            args, current_time, predicted_end_time, time_data["reset_time"]
         )
 
         # Build result dictionary
@@ -430,7 +437,8 @@ class DisplayController:
             "show_tokens_will_run_out": notifications["show_cost_will_exceed"],
             "original_limit": original_limit,
         }
-        self._apply_snapshot_limit_overlay(result, snapshot)
+        show_both = getattr(args, "show_both", False)
+        self._apply_snapshot_limit_overlay(result, snapshot, show_both)
         return result
 
     @staticmethod
@@ -443,25 +451,63 @@ class DisplayController:
             return None
         return number if math.isfinite(number) else None
 
+    @staticmethod
+    def _snapshot_token_exhaustion(snapshot: Optional[dict]) -> Optional[datetime]:
+        """When the snapshot's token forecast expects this window to run dry."""
+        forecast = (snapshot or {}).get("forecast") or {}
+        value = forecast.get("predicted_tokens_exhausted_at")
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
     def _apply_snapshot_limit_overlay(
-        self, processed_data: Dict[str, Any], snapshot: Optional[dict]
+        self,
+        processed_data: Dict[str, Any],
+        snapshot: Optional[dict],
+        show_both: bool = False,
     ) -> None:
         """Overlay official/experimental five-hour limit data onto rich TUI fields."""
         if not snapshot:
             return
 
         five_hour = (snapshot.get("limits") or {}).get("five_hour") or {}
+        confidence = five_hour.get("confidence") or "unknown"
         pct = self._finite_float(five_hour.get("used_percentage"))
+        external = confidence in {"official", "experimental"}
+
+        if show_both:
+            # Reserve the row even with no usable number so the layout does not
+            # jump between refreshes while the reader watches it.
+            processed_data["show_api_row"] = True
+            processed_data["api_usage_percentage"] = pct if external else None
+            processed_data["api_limit_confidence"] = confidence if external else None
+            processed_data["api_limit_stale"] = bool(snapshot.get("stale"))
+
+        if show_both and external:
+            # The API row already carries the external number; keep the headline
+            # row on the local estimate so the two rows compare rather than
+            # repeat the same percentage.
+            local_pct = self._finite_float(
+                (snapshot.get("local") or {}).get("used_percentage")
+            )
+            if local_pct is not None:
+                processed_data["usage_percentage"] = local_pct
+                processed_data["limit_confidence"] = "local_estimate"
+                processed_data["limit_stale"] = False
+                # tokens_used/token_limit already hold the local counts, and an
+                # external block carries neither, so leave them untouched.
+                return
+
         if pct is None:
             return
 
-        confidence = five_hour.get("confidence") or "unknown"
         processed_data["usage_percentage"] = pct
         processed_data["limit_confidence"] = confidence
-        processed_data["limit_stale"] = bool(snapshot.get("stale")) and confidence in {
-            "official",
-            "experimental",
-        }
+        processed_data["limit_stale"] = bool(snapshot.get("stale")) and external
 
         tokens_used = self._finite_float(five_hour.get("tokens_used"))
         token_limit = self._finite_float(five_hour.get("token_limit"))

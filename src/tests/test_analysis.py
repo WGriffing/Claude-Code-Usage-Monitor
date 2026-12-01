@@ -22,6 +22,7 @@ from claude_monitor.data.analysis import (
     _is_limit_in_block_timerange,
     _process_burn_rates,
     analyze_usage,
+    apply_reported_window_end,
 )
 
 
@@ -666,7 +667,12 @@ class TestBlockConversion:
         assert result["id"] == "test_block"
         assert result["isActive"] is True
         assert result["isGap"] is False
-        assert result["totalTokens"] == 150
+        # Limit-weighted, not the raw total: 100 in + 50 out + 10 cache-creation
+        # count in full, 5 cache-read at 0.03 -> int(160.15). Cache reads barely
+        # count against the window; see core/limits.py.
+        assert result["totalTokens"] == 160
+        # The honest breakdown is untouched.
+        assert result["tokenCounts"]["cacheReadInputTokens"] == 5
         assert result["entries_count"] == 1
 
     def test_add_optional_block_data_all_fields(self) -> None:
@@ -738,3 +744,111 @@ class TestBlockConversion:
 
         mock_create_base.assert_any_call(block1)
         mock_create_base.assert_any_call(block2)
+
+
+class TestApplyReportedWindowEnd:
+    """Reported reset times must drive the current window, not start+5h."""
+
+    NOW = datetime(2026, 8, 17, 20, 10, tzinfo=timezone.utc)
+
+    @staticmethod
+    def _blocks(end: str, is_active: bool = True) -> list[dict]:
+        return [
+            {
+                "id": "b0",
+                "isGap": True,
+                "isActive": False,
+                "startTime": "2026-08-17T10:00:00+00:00",
+                "endTime": "2026-08-17T15:00:00+00:00",
+            },
+            {
+                "id": "b1",
+                "isGap": False,
+                "isActive": is_active,
+                "startTime": "2026-08-17T16:00:00+00:00",
+                "endTime": end,
+            },
+        ]
+
+    @staticmethod
+    def _epoch(dt: datetime) -> int:
+        return int(dt.timestamp())
+
+    def test_moves_window_end_to_reported_half_hour_reset(self) -> None:
+        """A :30 reset must replace the on-the-hour start+5h estimate."""
+        blocks = self._blocks("2026-08-17T21:00:00+00:00")
+        reset = datetime(2026, 8, 17, 21, 30, tzinfo=timezone.utc)
+
+        assert (
+            apply_reported_window_end(blocks, self._epoch(reset), now=self.NOW) is True
+        )
+        assert blocks[1]["endTime"] == reset.isoformat()
+        assert blocks[1]["isActive"] is True
+
+    def test_revives_window_the_local_estimate_thinks_already_ended(self) -> None:
+        """The dead zone: local end passed, reported reset has not."""
+        # Local math ends the window at 20:00; the real reset is 20:30 and it is
+        # now 20:10, so the block must not read as expired.
+        blocks = self._blocks("2026-08-17T20:00:00+00:00", is_active=False)
+        reset = datetime(2026, 8, 17, 20, 30, tzinfo=timezone.utc)
+
+        assert (
+            apply_reported_window_end(blocks, self._epoch(reset), now=self.NOW) is True
+        )
+        assert blocks[1]["isActive"] is True
+        assert blocks[1]["endTime"] == reset.isoformat()
+
+    def test_deactivates_once_the_reported_reset_has_passed(self) -> None:
+        blocks = self._blocks("2026-08-17T20:00:00+00:00")
+        reset = datetime(2026, 8, 17, 20, 5, tzinfo=timezone.utc)
+
+        apply_reported_window_end(blocks, self._epoch(reset), now=self.NOW)
+        assert blocks[1]["isActive"] is False
+
+    def test_is_idempotent(self) -> None:
+        """The live block list is cached and re-adjusted every refresh."""
+        blocks = self._blocks("2026-08-17T21:00:00+00:00")
+        reset = datetime(2026, 8, 17, 21, 30, tzinfo=timezone.utc)
+
+        assert apply_reported_window_end(blocks, self._epoch(reset), now=self.NOW)
+        first = dict(blocks[1])
+        # A second pass reports no move and changes nothing.
+        assert (
+            apply_reported_window_end(blocks, self._epoch(reset), now=self.NOW) is False
+        )
+        assert blocks[1] == first
+
+    def test_ignores_reset_belonging_to_another_window(self) -> None:
+        """Hour-rounding skews the boundary by under an hour; 5h is another window."""
+        blocks = self._blocks("2026-08-17T21:00:00+00:00")
+        reset = datetime(2026, 8, 18, 2, 30, tzinfo=timezone.utc)
+
+        assert (
+            apply_reported_window_end(blocks, self._epoch(reset), now=self.NOW) is False
+        )
+        assert blocks[1]["endTime"] == "2026-08-17T21:00:00+00:00"
+
+    def test_never_adjusts_a_gap_block(self) -> None:
+        gap_only = [self._blocks("2026-08-17T21:00:00+00:00")[0]]
+        reset = datetime(2026, 8, 17, 15, 30, tzinfo=timezone.utc)
+
+        assert (
+            apply_reported_window_end(gap_only, self._epoch(reset), now=self.NOW)
+            is False
+        )
+        assert gap_only[0]["isActive"] is False
+
+    def test_tolerates_missing_and_malformed_input(self) -> None:
+        blocks = self._blocks("2026-08-17T21:00:00+00:00")
+        assert apply_reported_window_end([], 1_787_013_000) is False
+        assert apply_reported_window_end(blocks, None, now=self.NOW) is False
+        assert apply_reported_window_end(blocks, "not-an-epoch", now=self.NOW) is False
+        assert apply_reported_window_end(blocks, True, now=self.NOW) is False
+        assert (
+            apply_reported_window_end(
+                [{"isGap": False, "startTime": "x", "endTime": "nope"}],
+                1_787_013_000,
+                now=self.NOW,
+            )
+            is False
+        )

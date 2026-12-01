@@ -27,7 +27,11 @@ _LOCAL = "local_estimate"
 _OFFICIAL = "official"
 _EXPERIMENTAL = "experimental"
 _UNKNOWN = "unknown"
+# Confidences that mean "a source outside the local estimate reported this".
+_REPORTED = frozenset({_OFFICIAL, _EXPERIMENTAL})
 _PACE_TOLERANCE_POINTS = 10.0
+# How long after a refusal the limit is still assumed to be in force.
+_LIMIT_STILL_IN_FORCE_SECONDS = 5 * 60
 _FIVE_HOUR_SECONDS = 5 * 60 * 60
 
 
@@ -164,13 +168,38 @@ def _pace_from_window(window: Dict[str, Any], now: datetime) -> Dict[str, Any]:
     }
 
 
-def _status(active: Optional[dict], used_pct: Optional[float]) -> tuple[int, str]:
+def _recently_refused(active: Optional[dict], now: datetime) -> bool:
+    """Whether a limit refusal is recent enough to still be in force.
+
+    A window is five hours wide, so it can easily hold a refusal from hours ago
+    that has long since cleared. Treating any of them as "limited right now"
+    makes ``--once`` exit 11 for the rest of the window — which reads as a failed
+    command to anything running it, a statusline included.
+    """
+    for message in (active or {}).get("limitMessages") or []:
+        if not isinstance(message, dict):
+            continue
+        try:
+            stamped = datetime.fromisoformat(str(message.get("timestamp")))
+        except (TypeError, ValueError):
+            continue
+        if stamped.tzinfo is None:
+            stamped = stamped.replace(tzinfo=timezone.utc)
+        age = (now - stamped).total_seconds()
+        if 0 <= age <= _LIMIT_STILL_IN_FORCE_SECONDS:
+            return True
+    return False
+
+
+def _status(
+    active: Optional[dict], used_pct: Optional[float], now: datetime
+) -> tuple[int, str]:
     # A known utilization (e.g. an official limit) drives the status even with no
     # local active block; only when utilization is unknown does the lack of a
     # local session make the result indeterminate.
     if used_pct is None:
         return 20, "no_active_session" if active is None else "indeterminate"
-    if (active and active.get("limitMessages")) or used_pct >= 100.0:
+    if _recently_refused(active, now) or used_pct >= 100.0:
         return 11, "limit_hit"
     if used_pct >= Plans.LIMIT_DETECTION_THRESHOLD * 100:
         return 10, "near_limit"
@@ -207,6 +236,25 @@ def _model_distribution(per_model: Optional[dict]) -> List[Dict[str, Any]]:
     return out
 
 
+def _model_label(
+    reported: Optional[str], distribution: List[Dict[str, Any]]
+) -> Optional[str]:
+    """Name the model in use: what Claude Code reports, else what dominates usage.
+
+    A reported name comes from the live session and is exact ("Opus 5"). Without
+    one, the heaviest family in this window is the best available answer, and it
+    is a family rather than a version ("Opus"), so it is not dressed up as more
+    precise than it is.
+    """
+    if isinstance(reported, str) and reported.strip():
+        return reported.strip()
+    for entry in distribution:
+        family = entry.get("family")
+        if isinstance(family, str) and family and family != "other":
+            return family.title()
+    return None
+
+
 def build_snapshot(
     data: Optional[dict],
     args: Any,
@@ -214,6 +262,7 @@ def build_snapshot(
     official: Optional[dict] = None,
     api_limits: Optional[dict] = None,
     now: Optional[datetime] = None,
+    model: Optional[str] = None,
 ) -> dict:
     """Build the one-shot snapshot dict from a single analysis payload.
 
@@ -226,6 +275,9 @@ def build_snapshot(
             ``used_percentage`` it overrides the local estimate for that window
             and becomes ``confidence="official"``; the five-hour value also
             drives the exit-code status.
+        model: optional model display name reported by the live session (e.g.
+            from Claude Code's statusline payload). Falls back to the dominant
+            local model family when absent.
         api_limits: optional opt-in experimental OAuth usage API limits. Fresh
             official limits win; otherwise fresh API windows override local
             estimates with ``confidence="experimental"``.
@@ -252,12 +304,18 @@ def build_snapshot(
             "cache_read_input_tokens": tc.get("cacheReadInputTokens", 0),
         }
         tokens["total_tokens"] = sum(tokens.values())  # cache-inclusive honest total
-        used = active.get("totalTokens", 0)  # input+output, matches displayed util
+        # Limit-weighted, not the raw total: cache reads barely count against the
+        # window (see core/limits.py). local.tokens keeps the honest breakdown.
+        used = active.get("totalTokens", 0)
         # Real (unclamped) ratio drives the exit code so rounding can't false-fire;
         # a local estimate may legitimately exceed 100% (over the P90/plan limit).
         raw_pct = (100 * used / token_limit) if has_limit else None
         used_pct = round(raw_pct, 1) if raw_pct is not None else None
         burn = active.get("burnRate") or {}
+        # Prefer a reset time parsed from a limit message (what Claude actually
+        # told the user) over the start+5h estimate (#114, #106).
+        local_reset = active.get("usageLimitResetTime") or active.get("endTime")
+
         local = {
             "is_active": True,
             "session_start": active.get("startTime"),
@@ -265,13 +323,18 @@ def build_snapshot(
             "tokens": tokens,
             "cost_usd": active.get("costUSD", 0.0),
             "sent_messages": active.get("sentMessagesCount", 0),
+            "tokens_used": used,
+            "token_limit": token_limit if has_limit else None,
+            # The local estimate is kept here verbatim so it survives an
+            # official/experimental override of limits.five_hour — --show-both
+            # renders the two side by side.
+            "used_percentage": used_pct,
             "burn_rate_tokens_per_minute": burn.get("tokensPerMinute"),
             "burn_rate_cost_per_hour": burn.get("costPerHour"),
             "model_distribution": _model_distribution(active.get("perModelStats")),
+            "resets_at": local_reset,
         }
-        # Prefer a reset time parsed from a limit message (what Claude actually
-        # told the user) over the start+5h estimate (#114, #106).
-        local_reset = active.get("usageLimitResetTime") or active.get("endTime")
+
         five_hour = {
             "used_percentage": used_pct,
             "tokens_used": used,
@@ -282,8 +345,8 @@ def build_snapshot(
             "confidence": _LOCAL,
         }
         tokens_remaining = max(0, token_limit - used) if has_limit else None
-        # Forecast on an input+output burn rate (used / duration) so the basis
-        # matches tokens_remaining; the cache-inclusive burn rate would be wrong here.
+        # Forecast on a limit-weighted burn rate (used / duration) so the basis
+        # matches tokens_remaining; a raw-token burn rate would be wrong here.
         duration = active.get("durationMinutes") or 0
         io_burn = used / duration if duration else 0
         minutes_remaining = (
@@ -322,9 +385,13 @@ def build_snapshot(
             },
             "cost_usd": 0.0,
             "sent_messages": 0,
+            "tokens_used": None,
+            "token_limit": token_limit if has_limit else None,
+            "used_percentage": None,
             "burn_rate_tokens_per_minute": None,
             "burn_rate_cost_per_hour": None,
             "model_distribution": [],
+            "resets_at": None,
         }
         five_hour = {
             "used_percentage": None,
@@ -346,8 +413,8 @@ def build_snapshot(
         }
 
     real_blocks = [b for b in blocks if not b.get("isGap")]
-    # Cache-inclusive total so local_history agrees with local.tokens.total_tokens
-    # (block["totalTokens"] is the input+output display-utilization value only).
+    # Raw cache-inclusive total so local_history agrees with
+    # local.tokens.total_tokens (block["totalTokens"] is limit-weighted instead).
     hist_tokens = sum(_block_total_tokens(b) for b in real_blocks)
     hist_cost = round(sum(b.get("costUSD", 0.0) or 0.0 for b in real_blocks), 4)
 
@@ -373,34 +440,44 @@ def build_snapshot(
     # A stale capture (older than the freshness TTL) must NOT drive status/display
     # as current truth — treat it like an expired window and fall back to the local
     # estimate, keeping the stale flag only as a transparency signal.
+    # Both reported sources come from Anthropic, so between them the *fresher*
+    # capture is the better description of the live limit. Official still wins a
+    # tie, being the documented source, but it no longer outranks an API reading
+    # taken minutes later — outside a Claude Code session nothing refreshes the
+    # official capture, and deferring to it there serves a knowingly older number.
+    reported = [
+        (_OFFICIAL, _official_block, official),
+        (_EXPERIMENTAL, _api_block, api_limits),
+    ]
+    usable = [r for r in reported if r[2] and not r[2].get("stale")]
+    usable.sort(
+        key=lambda r: (-(r[2].get("captured_at_epoch") or 0), r[0] != _OFFICIAL)
+    )
+
     official_had_percentage = False
-    if official and not official.get("stale"):
-        off_five = official.get("five_hour") or {}
-        if off_five.get("used_percentage") is not None:
-            five_hour = _official_block(off_five)
-            status_pct = off_five["used_percentage"]
-            headline_confidence = _OFFICIAL
+    for confidence, to_block, limits in usable:
+        src_five = limits.get("five_hour") or {}
+        if (
+            five_hour.get("confidence") not in _REPORTED
+            and src_five.get("used_percentage") is not None
+        ):
+            five_hour = to_block(src_five)
+            status_pct = src_five["used_percentage"]
+            headline_confidence = confidence
             official_had_percentage = True
-        off_seven = official.get("seven_day") or {}
-        if off_seven.get("used_percentage") is not None:
-            seven_day = _official_block(off_seven)
+        src_seven = limits.get("seven_day") or {}
+        if (
+            seven_day.get("confidence") not in _REPORTED
+            and src_seven.get("used_percentage") is not None
+        ):
+            seven_day = to_block(src_seven)
             # Weekly exhaustion limits usage too: let the higher of the two
-            # official windows drive the exit status.
-            seven_pct = off_seven["used_percentage"]
+            # reported windows drive the exit status.
+            seven_pct = src_seven["used_percentage"]
             status_pct = seven_pct if status_pct is None else max(status_pct, seven_pct)
+            if headline_confidence == _LOCAL:
+                headline_confidence = confidence
             official_had_percentage = True
-    if not official_had_percentage and api_limits and not api_limits.get("stale"):
-        api_five = api_limits.get("five_hour") or {}
-        if api_five.get("used_percentage") is not None:
-            five_hour = _api_block(api_five)
-            status_pct = api_five["used_percentage"]
-            headline_confidence = _EXPERIMENTAL
-        api_seven = api_limits.get("seven_day") or {}
-        if api_seven.get("used_percentage") is not None:
-            seven_day = _api_block(api_seven)
-            seven_pct = api_seven["used_percentage"]
-            status_pct = seven_pct if status_pct is None else max(status_pct, seven_pct)
-            headline_confidence = _EXPERIMENTAL
 
     if (
         official
@@ -411,7 +488,7 @@ def build_snapshot(
     if api_limits and api_limits.get("stale") and not official_had_percentage:
         snapshot_stale = True
 
-    code, label = _status(active, status_pct)
+    code, label = _status(active, status_pct, current_time)
     if label == "limit_hit":
         forecast = {
             **forecast,
@@ -435,6 +512,7 @@ def build_snapshot(
         },
         "confidence": headline_confidence,
         "stale": snapshot_stale,
+        "model": _model_label(model, local["model_distribution"]),
         "plan": plan,
         "plan_info": plan_info,
         "limits": {

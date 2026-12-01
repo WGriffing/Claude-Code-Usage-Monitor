@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -65,10 +66,32 @@ def _clean_pct(value: Any) -> Optional[float]:
     return float(value)
 
 
+def _reset_epoch(value: Any) -> Optional[int]:
+    """Coerce ``resets_at`` to epoch seconds from either an int or an ISO string.
+
+    The documented shape is epoch seconds, but accepting ISO-8601 too costs
+    nothing and keeps the reset time — which drives the countdown and the
+    run-out warning — from being silently dropped if the payload carries a
+    timestamp string instead. Mirrors the experimental API reader.
+    """
+    numeric = _finite_int(value)
+    if numeric is not None:
+        return numeric
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.astimezone(timezone.utc).timestamp())
+
+
 def _window(raw: Any, now_epoch: Optional[int]) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
-    epoch = _finite_int(raw.get("resets_at"))
+    epoch = _reset_epoch(raw.get("resets_at"))
     pct = _clean_pct(raw.get("used_percentage"))
     # At or past the reset time the window has rolled over: the captured
     # percentage is for an expired window and no longer reflects the live limit.

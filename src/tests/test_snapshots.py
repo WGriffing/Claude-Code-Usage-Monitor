@@ -1,7 +1,7 @@
 """Tests for the one-shot usage snapshot builder (#126)."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from claude_monitor.output.snapshots import SNAPSHOT_SCHEMA_VERSION, build_snapshot
@@ -205,8 +205,20 @@ def test_no_limit_status_indeterminate() -> None:
 
 
 def test_limit_messages_force_limit_hit() -> None:
+    """A refusal outranks the local percentage — while it is still in force."""
+    now = datetime(2026, 6, 27, 16, 0, tzinfo=timezone.utc)
     snap = build_snapshot(
-        _data(limitMessages=[{"type": "rate_limit"}]), _args(), token_limit=19000
+        _data(
+            limitMessages=[
+                {
+                    "type": "rate_limit",
+                    "timestamp": (now - timedelta(seconds=30)).isoformat(),
+                }
+            ]
+        ),
+        _args(),
+        token_limit=19000,
+        now=now,
     )
     assert snap["status"]["code"] == 11
 
@@ -219,3 +231,93 @@ def test_model_distribution_includes_all_families() -> None:
     # Percentages are model-relative (input+output), so they sum to ~100 — not
     # diluted by cache-read tokens.
     assert round(sum(m["percentage"] for m in dist)) == 100
+
+
+def test_local_block_keeps_its_own_percentage_under_api_override() -> None:
+    """--show-both needs the local estimate after five_hour flips source."""
+    api_limits = {
+        "five_hour": {"used_percentage": 17.0, "resets_at_epoch": 1782579600},
+        "seven_day": {"used_percentage": None, "resets_at_epoch": None},
+        "stale": False,
+    }
+    snap = build_snapshot(_data(), _args(), token_limit=19000, api_limits=api_limits)
+
+    assert snap["limits"]["five_hour"]["used_percentage"] == 17.0
+    assert snap["limits"]["five_hour"]["confidence"] == "experimental"
+    assert snap["local"]["used_percentage"] == 63.2
+
+
+def test_limits_block_exposes_only_the_two_contract_windows() -> None:
+    """limits.* children are all shaped like rate_limits.{five_hour,seven_day}."""
+    snap = build_snapshot(_data(), _args(), token_limit=19000)
+    assert set(snap["limits"]) == {"five_hour", "seven_day"}
+
+
+def test_model_label_prefers_the_reported_name() -> None:
+    snap = build_snapshot(_data(), _args(), token_limit=19000, model="Opus 5")
+    assert snap["model"] == "Opus 5"
+
+
+def test_model_label_falls_back_to_dominant_local_family() -> None:
+    """No reported name: the heaviest family in the window, as a family."""
+    snap = build_snapshot(_data(), _args(), token_limit=19000)
+    # The fixture is opus-heavy (6200+2900 vs 1900+540).
+    assert snap["model"] == "Opus"
+
+
+def test_model_label_is_none_when_nothing_is_known() -> None:
+    snap = build_snapshot(_data(active=False), _args(), token_limit=19000)
+    assert snap["model"] is None
+
+
+def test_model_label_ignores_blank_reported_names() -> None:
+    snap = build_snapshot(_data(), _args(), token_limit=19000, model="   ")
+    assert snap["model"] == "Opus"
+
+
+def _limit_msg(minutes_ago: int, now: datetime) -> dict:
+    stamp = now - timedelta(minutes=minutes_ago)
+    return {"type": "api_rate_limit", "timestamp": stamp.isoformat(), "content": "429"}
+
+
+def test_a_cleared_refusal_does_not_report_as_limit_hit() -> None:
+    """A 429 hours ago is still inside the 5h window but has long since cleared.
+
+    Reporting it as limit_hit makes --once exit 11, which anything running the
+    command reads as failure — it blanks a statusline.
+    """
+    now = datetime(2026, 6, 27, 16, 0, tzinfo=timezone.utc)
+    snap = build_snapshot(
+        _data(limitMessages=[_limit_msg(180, now)]),
+        _args(),
+        token_limit=19000,
+        now=now,
+    )
+    assert snap["status"] == {"code": 0, "label": "ok"}
+
+
+def test_a_fresh_refusal_still_reports_limit_hit() -> None:
+    now = datetime(2026, 6, 27, 16, 0, tzinfo=timezone.utc)
+    snap = build_snapshot(
+        _data(limitMessages=[_limit_msg(1, now)]),
+        _args(),
+        token_limit=19000,
+        now=now,
+    )
+    assert snap["status"] == {"code": 11, "label": "limit_hit"}
+
+
+def test_exhausted_percentage_still_reports_limit_hit_without_any_message() -> None:
+    snap = build_snapshot(_data(totalTokens=20000), _args(), token_limit=19000)
+    assert snap["status"]["code"] == 11
+
+
+def test_malformed_limit_message_timestamps_are_ignored() -> None:
+    now = datetime(2026, 6, 27, 16, 0, tzinfo=timezone.utc)
+    snap = build_snapshot(
+        _data(limitMessages=[{"timestamp": "not-a-date"}, "junk", {}]),
+        _args(),
+        token_limit=19000,
+        now=now,
+    )
+    assert snap["status"]["code"] == 0

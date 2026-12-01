@@ -632,3 +632,105 @@ class TestP90Calculator:
         result = _calculate_p90_from_blocks(blocks, config)
 
         assert 8000 <= result <= 10000
+
+
+def _calc(blocks, cfg):
+    from claude_monitor.core.p90_calculator import _calculate_p90_from_blocks
+
+    return _calculate_p90_from_blocks(blocks, cfg)
+
+
+def _p90fn(values):
+    from claude_monitor.core.p90_calculator import _p90
+
+    return _p90(values)
+
+
+def _Calc(cfg):
+    from claude_monitor.core.p90_calculator import P90Calculator
+
+    return P90Calculator(cfg)
+
+
+class TestP90CalibrationTiers:
+    """The limit is calibrated on the best available evidence (#dead-filter)."""
+
+    from claude_monitor.core.p90_calculator import P90Config as _Cfg
+
+    CFG = _Cfg(
+        common_limits=[19_000, 88_000, 220_000, 880_000],
+        limit_threshold=0.95,
+        default_min_limit=1_000,
+        cache_ttl_seconds=3600,
+    )
+
+    @staticmethod
+    def _block(
+        tokens: int, *, hit: bool = False, active: bool = False, gap: bool = False
+    ) -> dict:
+        block: dict = {"totalTokens": tokens, "isActive": active, "isGap": gap}
+        if hit:
+            block["limitMessages"] = [{"content": "limit reached"}]
+        return block
+
+    def test_prefers_windows_with_a_real_limit_message(self) -> None:
+        """Cache-inclusive totals all clear the token threshold, so it cannot
+        discriminate; a real limit message must win and keep the P90 high."""
+        blocks = [self._block(t) for t in (11_000_000, 12_000_000, 13_000_000)]
+        blocks += [self._block(t, hit=True) for t in (30_000_000, 31_000_000)]
+
+        limit = _calc(blocks, self.CFG)
+
+        # Calibrated on the two limit-hit windows, not dragged down by the light ones.
+        assert limit >= 30_000_000
+        # The old all-windows behaviour would have landed far lower.
+        assert (
+            _p90fn([11_000_000, 12_000_000, 13_000_000, 30_000_000, 31_000_000]) < limit
+        )
+
+    def test_falls_back_to_the_token_threshold_without_limit_messages(self) -> None:
+        blocks = [self._block(200), self._block(500_000), self._block(900_000)]
+
+        limit = _calc(blocks, self.CFG)
+
+        # 500k and 900k clear a known threshold (220k*0.95); 200 does not, so the
+        # trivial window must not drag the estimate down.
+        assert limit == _p90fn([500_000, 900_000])
+        assert limit > _p90fn([200, 500_000, 900_000])
+
+    def test_falls_back_to_all_windows_on_a_fresh_install(self) -> None:
+        blocks = [self._block(5_000), self._block(9_000)]
+        assert _calc(blocks, self.CFG) > self.CFG.default_min_limit
+
+    def test_returns_the_floor_with_no_usable_history(self) -> None:
+        assert _calc([], self.CFG) == 1_000
+        only_noise = [
+            self._block(0),
+            self._block(5, active=True),
+            self._block(9, gap=True),
+        ]
+        assert _calc(only_noise, self.CFG) == 1_000
+
+    def test_a_single_limit_window_does_not_crash(self) -> None:
+        """statistics.quantiles needs two points; one real limit event is enough."""
+        blocks = [self._block(9_000_000), self._block(25_000_000, hit=True)]
+        assert _calc(blocks, self.CFG) == 25_000_000
+
+    def test_ignores_the_active_window(self) -> None:
+        """The in-progress window is incomplete and must not calibrate the limit."""
+        blocks = [
+            self._block(25_000_000, hit=True),
+            self._block(99_000_000, hit=True, active=True),
+        ]
+        assert _calc(blocks, self.CFG) == 25_000_000
+
+    def test_cached_path_carries_the_limit_message_signal(self) -> None:
+        """The lru_cache tuple must not drop the flag the tiers depend on."""
+        blocks = [self._block(t) for t in (11_000_000, 12_000_000)]
+        blocks += [self._block(30_000_000, hit=True)]
+        calc = _Calc(self.CFG)
+
+        cached = calc.calculate_p90_limit(blocks, use_cache=True)
+        uncached = calc.calculate_p90_limit(blocks, use_cache=False)
+
+        assert cached == uncached == 30_000_000

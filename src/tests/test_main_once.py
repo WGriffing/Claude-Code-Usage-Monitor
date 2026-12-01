@@ -3,6 +3,7 @@
 import argparse
 import importlib
 import json
+import time
 from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import patch
@@ -228,7 +229,7 @@ def test_once_api_usage_is_opt_in_experimental(
 def test_once_fresh_official_skips_experimental_api(
     tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
-    """Fresh statusline data stays authoritative even when --api is enabled."""
+    """A *currently* captured statusline reading stays authoritative under --api."""
     args = _args("json")
     args.api = True
     args.api_cache_file = str(tmp_path / "api.json")
@@ -236,7 +237,8 @@ def test_once_fresh_official_skips_experimental_api(
     official = {
         "five_hour": {"used_percentage": 12.0, "resets_at_epoch": 1782579600},
         "seven_day": None,
-        "captured_at_epoch": 1782570000,
+        # Captured just now, so no live fetch could be any more current.
+        "captured_at_epoch": int(time.time()),
         "stale": False,
     }
 
@@ -247,6 +249,71 @@ def test_once_fresh_official_skips_experimental_api(
     assert read_api.call_count == 0
     assert rc == 0
     assert doc["confidence"] == "official"
+    assert doc["limits"]["five_hour"]["confidence"] == "official"
+    assert doc["limits"]["five_hour"]["used_percentage"] == 12.0
+
+
+def test_once_api_refreshes_past_an_ageing_official_capture(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """--api must not sit on a minutes-old capture waiting for it to expire.
+
+    Nothing refreshes the official capture outside a Claude Code session, so an
+    explicit --api yields only to an equally current reading (#standalone).
+    """
+    now = int(time.time())
+    args = _args("json")
+    args.api = True
+    args.api_cache_file = str(tmp_path / "api.json")
+    args.api_ttl_seconds = 180
+    official = {
+        "five_hour": {"used_percentage": 12.0, "resets_at_epoch": now + 9000},
+        "seven_day": None,
+        "captured_at_epoch": now - 400,  # still "fresh" (<600s) but ageing
+        "stale": False,
+    }
+    api_limits = {
+        "five_hour": {"used_percentage": 44.0, "resets_at_epoch": now + 9000},
+        "seven_day": None,
+        "captured_at_epoch": now,  # just fetched
+        "stale": False,
+    }
+
+    with patch.object(
+        cli_main, "read_api_limits", return_value=api_limits, create=True
+    ) as read_api:
+        _run(args, _payload(total=1000), official=official)
+
+    doc = json.loads(capsys.readouterr().out)
+    assert read_api.call_count == 1, "an ageing capture must not suppress the fetch"
+    # The fresher reading describes the live limit.
+    assert doc["limits"]["five_hour"]["used_percentage"] == 44.0
+    assert doc["limits"]["five_hour"]["confidence"] == "experimental"
+
+
+def test_once_official_wins_when_captured_at_the_same_moment(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """Equally current readings: the documented source breaks the tie."""
+    now = int(time.time())
+    args = _args("json")
+    args.api = True
+    args.api_cache_file = str(tmp_path / "api.json")
+    args.api_ttl_seconds = 180
+    official = {
+        "five_hour": {"used_percentage": 12.0, "resets_at_epoch": now + 9000},
+        "seven_day": None,
+        "captured_at_epoch": now,
+        "stale": False,
+    }
+    api_limits = {**official, "five_hour": {"used_percentage": 44.0}}
+
+    with patch.object(
+        cli_main, "read_api_limits", return_value=api_limits, create=True
+    ):
+        _run(args, _payload(total=1000), official=official)
+
+    doc = json.loads(capsys.readouterr().out)
     assert doc["limits"]["five_hour"]["confidence"] == "official"
     assert doc["limits"]["five_hour"]["used_percentage"] == 12.0
 
@@ -270,4 +337,48 @@ def test_once_compact_prints_single_line(capsys: pytest.CaptureFixture) -> None:
     _run(args, _payload())
     out = capsys.readouterr().out.strip()
     assert "\n" not in out
-    assert out.startswith("claude") and "%" in out and "reset" in out
+    # Leads with the model in use (here the dominant local family, since this
+    # payload carries no reported name), then the usage fields.
+    assert out.startswith("Opus") and "%" in out and "reset" in out
+
+
+def _session_capture_calls(payload: dict) -> list:
+    """Run --once with `payload` on stdin; return capture_statusline's calls."""
+    import io
+
+    calls: list = []
+    with (
+        patch.object(
+            cli_main, "capture_statusline", side_effect=lambda p, **k: calls.append(p)
+        ),
+        patch("sys.stdin", io.StringIO(json.dumps(payload))),
+    ):
+        args = argparse.Namespace(
+            output="rich", plan="pro", refresh_rate=10, theme="dark", compact=True
+        )
+        _run(args, _payload())
+    return calls
+
+
+def test_once_captures_official_rate_limits_from_stdin() -> None:
+    """Claude Code pipes rate_limits to a statusline command; capture them."""
+    payload = {
+        "model": {"display_name": "Opus 5"},
+        "rate_limits": {"five_hour": {"used_percentage": 30, "resets_at": 1787013000}},
+    }
+    calls = _session_capture_calls(payload)
+
+    assert len(calls) == 1
+    assert calls[0]["rate_limits"]["five_hour"]["used_percentage"] == 30
+
+
+def test_once_never_tombstones_official_data() -> None:
+    """A payload without rate_limits must not erase a good prior capture.
+
+    capture_statusline writes a tombstone when the block is absent. That is right
+    for the dedicated --statusline writer but destructive on every refresh here.
+    """
+    assert _session_capture_calls({"model": {"display_name": "Opus 5"}}) == []
+    assert _session_capture_calls({"rate_limits": {}}) == []
+    assert _session_capture_calls({"rate_limits": None}) == []
+    assert _session_capture_calls({"rate_limits": "nope"}) == []
