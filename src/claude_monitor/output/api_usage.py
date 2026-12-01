@@ -12,6 +12,8 @@ import json
 import logging
 import math
 import os
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -189,8 +191,29 @@ def read_oauth_token(credentials_path: Optional[Path] = None) -> Optional[str]:
     try:
         payload = json.loads(path.read_text())
     except (OSError, ValueError):
+        payload = None
+    token = _token_from_payload(payload)
+    if token or credentials_path is not None or sys.platform != "darwin":
+        return token
+    return _token_from_payload(_read_macos_keychain())
+
+
+_KEYCHAIN_SERVICE = "Claude Code-credentials"
+
+
+def _read_macos_keychain() -> Any:
+    """Claude Code on macOS keeps credentials in the login Keychain, not a file."""
+    try:
+        out = subprocess.run(
+            ["security", "find-generic-password", "-s", _KEYCHAIN_SERVICE, "-w"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout
+        return json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return _token_from_payload(payload)
 
 
 def _retry_after_epoch(value: Optional[str], now_epoch: int) -> Optional[int]:
